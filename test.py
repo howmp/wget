@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke test for wget.exe: build it, serve a file over HTTP, run it."""
+"""Smoke test for wget.exe: build all variants, serve a file, run them."""
 import functools
 import http.server
 import pathlib
@@ -25,11 +25,15 @@ def run(exe, *args):
     return subprocess.run([str(exe), *map(str, args)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-def main():
+def build(exe, *extra):
+    subprocess.run([sys.executable, str(ROOT / 'build.py'), str(exe), *extra],
+                   check=True)
+
+def suite(label, extra, expected_size):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
-        exe = tmp / 'wget.exe'
-        subprocess.run([sys.executable, str(ROOT / 'build.py'), str(exe)], check=True)
+        exe = tmp / f'wget-{label}.exe'
+        build(exe, *extra)
 
         (tmp / 'payload.txt').write_text('hello from wget\n', encoding='utf-8')
         httpd = serve(tmp)
@@ -38,8 +42,12 @@ def main():
         failures = 0
         def check(name, cond, detail=''):
             nonlocal failures
-            print(('PASS ' if cond else 'FAIL ') + name + ('' if cond else ': ' + detail))
+            print(('PASS ' if cond else 'FAIL ') + f'[{label}] ' + name +
+                  ('' if cond else ': ' + detail))
             failures += 0 if cond else 1
+
+        check('size', exe.stat().st_size == expected_size,
+              f'{exe.stat().st_size} != {expected_size}')
 
         out = tmp / 'out.txt'
         r = run(exe, base + '/payload.txt', out)
@@ -59,7 +67,12 @@ def main():
 
         httpd.shutdown()
         httpd.server_close()
-        return 1 if failures else 0
+        return failures
+
+def main():
+    failures = 0
+    failures += suite('347', (), 347)
+    return 1 if failures else 0
 
 if __name__ == '__main__':
     sys.exit(main())
