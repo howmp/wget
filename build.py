@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build wget.exe - a tiny Win32 wget, assembled entirely in Python.
 
-Final image: 364 bytes.
+Final image: 328 bytes.
 
 Why this layout works
 ---------------------
@@ -11,13 +11,22 @@ The PE header itself (RVA 0x40..) is therefore *inside* a section, which means
 Windows will accept entry points, the import directory, IAT and strings placed
 in header fields that are normally unused:
 
-    0x004..0x03B  code (DOS header field area)
-    0x048..0x050  usage path (COFF header unused fields)
-    0x0C8..0x103  import descriptors  (optional-header data directories 2..15)
-    0x104..0x113  IAT
-    0x114..0x13B  import hint/name entries (also covers the section name)
-    0x150..0x15B  "shell32.dll"
-    0x160..0x16A  "urlmon.dll" (first bytes of section data)
+    0x004..0x039  code (DOS header field area)
+    0x048..0x04E  "urlmon"
+    0x04F..0x053  usage path (COFF header unused fields)
+    0x060..0x067  "shell32"
+    0x0C8..0x103  import descriptors (data directories 2..15)
+    0x0F8..0x0FF  shell32 IAT (inside the null descriptor)
+    0x102..0x127  hint/name strings (first name overlaps null descriptor)
+    0x138..0x13F  urlmon IAT (section table reloc/line fields)
+    0x120..0x147  section header (file ends at 0x148)
+
+Further space is saved by:
+  * SizeOfOptionalHeader = 0xC8 (NumberOfRvaAndSizes = 2; the unused
+    directory area is just padding we can use);
+  * DLL names without the .dll extension (the loader appends it);
+  * pointing IAT entries two bytes before each name, so the hint WORD can
+    live inside adjacent data; the null descriptor only needs Name == 0.
 
 The entry point must be inside a section, hence section VA=4 and entry=4.
 
@@ -30,26 +39,29 @@ Run:  python build.py [output.exe]
 import struct
 import sys
 
-def u16(v): return struct.pack('<H', v)
 def u32(v): return struct.pack('<I', v)
 def align(v, a): return (v + a - 1) // a * a
 
 IMAGE_BASE  = 0x400000
 ENTRY       = 0x004
-USAGE       = 0x048
+USAGE       = 0x04F
 DESC        = 0x0C8
-IAT         = 0x104
-STR_FUNCS   = 0x114
-STR_SHELL32 = 0x150
-STR_URLMON  = 0x160
+IAT1        = 0x0F8          # shell32 IAT (inside null descriptor)
+IAT2        = 0x138          # urlmon IAT
+STR1        = 0x102          # "CommandLineToArgvW"
+STR2        = 0x115          # "URLDownloadToFileW"
+STR_SHELL32 = 0x060          # "shell32"
+STR_URLMON  = 0x048          # "urlmon"
+S_OPT       = 0x0C8          # SizeOfOptionalHeader
 
 class TinyPE:
     def __init__(self, *, e_lfanew=0x40, section_va=4, file_align=4,
-                 sect_align=4, image_size=0x160):
+                 sect_align=4, image_size=0x160, size_of_optional=S_OPT):
         self.e_lfanew = e_lfanew
         self.section_va = section_va
         self.file_align = file_align
         self.sect_align = sect_align
+        self.size_of_optional = size_of_optional
         self.img = bytearray(image_size)
         self.patches = []
         self.dirs = {}
@@ -62,37 +74,8 @@ class TinyPE:
             self.img.extend(b'\0' * (rva + len(data) - len(self.img)))
         self.patches.append((rva, data, why))
 
-    def imports(self, desc_rva, iat_rva, funcs_rva, dll_rvas, dlls):
-        func_rva, cur = {}, funcs_rva
-        for dll, funcs in dlls:
-            for f in funcs:
-                func_rva[(dll, f)] = cur
-                entry = u16(0) + f.encode() + b'\0'
-                if len(entry) % 2:
-                    entry += b'\0'
-                self.put(cur, entry, 'hint/name ' + f)
-                cur += len(entry)
-        for dll, rva in dll_rvas.items():
-            self.put(rva, dll.encode() + b'\0', 'dll name ' + dll)
-
-        desc, iat, slots = bytearray(), bytearray(), {}
-        iat_cur = iat_rva
-        for dll, funcs in dlls:
-            desc += u32(0) + u32(0) + u32(0) + u32(dll_rvas[dll]) + u32(iat_cur)
-            for f in funcs:
-                slots[(dll, f)] = IMAGE_BASE + iat_cur
-                iat += u32(func_rva[(dll, f)])
-                iat_cur += 4
-            iat += u32(0)
-            iat_cur += 4
-        desc += b'\0' * 20
-        self.put(desc_rva, desc, 'import descriptors')
-        self.put(iat_rva, iat, 'IAT')
-        self.dirs[1] = (desc_rva, len(desc))
-        return slots
-
     def build(self, entry):
-        final = 0x160                      # section header must fit in the file
+        final = self.e_lfanew + 24 + self.size_of_optional + 40
         for rva, data, _ in self.patches:
             final = max(final, rva + len(data))
         raw_size = align(final - self.section_va, self.file_align)
@@ -103,9 +86,10 @@ class TinyPE:
         img[0x3C:0x40] = u32(self.e_lfanew)
         o = self.e_lfanew
         img[o:o+4] = b'PE\0\0'
-        img[o+4:o+24] = struct.pack('<HHIIIHH', 0x14C, 1, 0, 0, 0, 0xE0, 0x010F)
+        img[o+4:o+24] = struct.pack('<HHIIIHH', 0x14C, 1, 0, 0, 0,
+                                    self.size_of_optional, 0x010F)
 
-        opt = bytearray(0xE0)
+        opt = bytearray(self.size_of_optional)
         struct.pack_into('<HBB',    opt, 0x00, 0x10B, 0, 0)
         struct.pack_into('<I',      opt, 0x04, raw_size)          # SizeOfCode
         struct.pack_into('<II',     opt, 0x10, entry, self.section_va)
@@ -118,9 +102,9 @@ class TinyPE:
         struct.pack_into('<II',     opt, 0x58, 0, max(self.dirs, default=-1) + 1)
         for idx, (rva, size) in self.dirs.items():
             struct.pack_into('<II', opt, 0x60 + idx * 8, rva, size)
-        img[o+24:o+24+0xE0] = opt
+        img[o+24:o+24+self.size_of_optional] = opt
 
-        s = o + 24 + 0xE0
+        s = o + 24 + self.size_of_optional
         img[s:s+40] = struct.pack('<8sIIIIIIHHI', b'.text\0\0\0',
                                   final - self.section_va, self.section_va,
                                   raw_size, self.section_va, 0, 0, 0, 0, 0x60000020)
@@ -131,13 +115,27 @@ class TinyPE:
         return bytes(img)
 
 def wget_binary():
-    pe = TinyPE()
-    slots = pe.imports(DESC, IAT, STR_FUNCS,
-                       {'shell32.dll': STR_SHELL32, 'urlmon.dll': STR_URLMON},
-                       [('shell32.dll', ['CommandLineToArgvW']),
-                        ('urlmon.dll', ['URLDownloadToFileW'])])
-    cmdargv = slots[('shell32.dll', 'CommandLineToArgvW')]
-    urldl   = slots[('urlmon.dll', 'URLDownloadToFileW')]
+    pe = TinyPE(size_of_optional=S_OPT)
+
+    # Import descriptors.  Names are extensionless: the loader appends .dll.
+    # shell32's IAT is parked inside the terminating (null) descriptor: only
+    # its Name field has to stay zero, ForwarderChain/FirstThunk are reusable.
+    desc = (u32(0) + u32(0) + u32(0) + u32(STR_SHELL32) + u32(IAT1) +
+            u32(0) + u32(0) + u32(0) + u32(STR_URLMON)  + u32(IAT2) +
+            b'\0' * 20)
+    pe.put(DESC, desc, 'import descriptors')
+    pe.dirs[1] = (DESC, len(desc))
+
+    # IAT values point two bytes before each name.  The loader reads (and
+    # ignores) a hint WORD there: for shell32 it overlaps the null descriptor's
+    # FirstThunk, for urlmon the last character and NUL of the first name.
+    pe.put(IAT1, u32(STR1 - 2) + u32(0), 'IAT shell32')
+    pe.put(IAT2, u32(STR2 - 2) + u32(0), 'IAT urlmon')
+    pe.put(STR1, b'CommandLineToArgvW\0', 'name CommandLineToArgvW')
+    pe.put(STR2, b'URLDownloadToFileW\0', 'name URLDownloadToFileW')
+    pe.put(STR_SHELL32, b'shell32\0', 'dll shell32')
+    pe.put(STR_URLMON, b'urlmon\0', 'dll urlmon')
+    pe.put(USAGE, b'\x6a\x01\x58\x59\xc3', 'usage')  # push 1; pop eax; pop ecx; ret
 
     c = bytearray()
     # ---- 0x004: PEB -> ProcessParameters -> CommandLine.Buffer ----
@@ -149,7 +147,7 @@ def wget_binary():
     c += b'\x50'                          # push eax ; argc slot
     c += b'\x54'                          # push esp ; &argc
     c += b'\x50'                          # push eax ; cmdline
-    c += b'\xff\x15' + u32(cmdargv)       # call [CommandLineToArgvW]
+    c += b'\xff\x15' + u32(IMAGE_BASE + IAT1)       # call [CommandLineToArgvW]
     c += b'\x83\x3c\x24\x03'             # cmp dword [esp],3   (argc)
     jl_pos = len(c)
     c += b'\x7c\x00'                      # jl usage (patched below)
@@ -161,17 +159,18 @@ def wget_binary():
     c += b'\x52'                          # push edx ; file
     c += b'\x50'                          # push eax ; url
     c += b'\x6a\x00'                      # push 0   ; pCaller
-    c += b'\xff\x15' + u32(urldl)         # call [URLDownloadToFileW]
+    c += b'\xff\x15' + u32(IMAGE_BASE + IAT2)         # call [URLDownloadToFileW]
     # ---- HRESULT -> 0 / 2, drop the argc slot, return to loader ----
     c += b'\xc1\xe8\x1f'                  # shr eax,31
     c += b'\x01\xc0'                      # add eax,eax
-    c += b'\x83\xc4\x04'                  # add esp,4 (drop argc slot)
+    c += b'\x59'                          # pop ecx  (drop argc slot)
     c += b'\xc3'                          # ret
     assert ENTRY + len(c) <= 0x3C, hex(ENTRY + len(c))
 
-    usage = b'\xb8\x01\x00\x00\x00'        # mov eax,1
-    usage += b'\x83\xc4\x04'                # add esp,4 (drop argc slot)
-    usage += b'\xc3'                         # ret
+    usage = b'\x6a\x01'                   # push 1
+    usage += b'\x58'                      # pop eax
+    usage += b'\x59'                      # pop ecx  (drop argc slot)
+    usage += b'\xc3'                      # ret
     c[jl_pos + 1] = USAGE - (ENTRY + jl_pos + 2)
 
     pe.put(ENTRY, c, 'code')
