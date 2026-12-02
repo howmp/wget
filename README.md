@@ -93,12 +93,17 @@ wget.exe "https://www.qq.com/?ts=11111" 1.html
 
 ## 更新记录
 
+| 日期 | 大小 | 说明 |
+| --- | --- | --- |
+| 2024-12-13 | 862 | VC6 构建 + 手工 patch |
+| 2026-12-02 | 328 | Python 直接构造 PE |
+
 ### 2026年12月2日
 
 - 仓库只保留 Python 构建脚本（`build.py`、`test.py`）和本 README；删除 VC6 工程、C 源码和预编译二进制。
-- `build.py` 直接构造 PE，代码/导入表/字符串放进 PE 头，产物从 862 字节降到 328 字节。
 - 用 `CommandLineToArgvW` + `URLDownloadToFileW` 取代 `__getmainargs` + `printf`，不再依赖 msvcrt。
-- 进一步压缩：可选头缩到 `0xC8`、DLL 名去掉 `.dll`、IAT 复用空描述符和节表字段、hint 与字符串重叠。
+- `build.py` 直接构造 PE，代码/导入表/字符串放进 PE 头；可选头缩到 `0xC8`、DLL 名去掉 `.dll`、IAT 复用空描述符和节表字段、hint 与字符串重叠。
+- 体积：**862 -> 328 字节**（中间版本 364 字节）。
 
 ### 2024年12月13日
 
